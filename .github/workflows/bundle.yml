@@ -103,6 +103,10 @@ jobs:
       platforms: ${{ steps.revisions.outputs.platforms }}
       exclude-jobs: ${{ steps.revisions.outputs.exclude-jobs }}
       narrowed: ${{ steps.revisions.outputs.narrowed }}
+      # this workflow's repository and commit, also when called from another repository: build packs the bundle of
+      # this commit ("with" of a called workflow cannot read the job context)
+      repository: ${{ job.workflow_repository }}
+      sha: ${{ job.workflow_sha }}
       staging-artifacts: ${{ steps.find.outputs.staging-artifacts }}
       missing: ${{ steps.find.outputs.missing }}
     steps:
@@ -411,16 +415,19 @@ jobs:
               for key, value in outputs.items():
                   f.write(f"{key}={json.dumps(value)}\n")
 
-  # once every staging is in the run, pulled or staged; a staging found in the registry skips its stage job
+  # once every staging is in the run, pulled or staged; a staging found in the registry skips its stage job. The bundle
+  # of this workflow's own repository and commit: reusable.yml would check out the run's, a caller's when called
   build:
     name: Build
-    needs: [configure, pull, stage-opendaq, stage-opcua-modules, stage-mqtt-module, stage-lt-streaming-modules,
-            stage-asam-cmp-modules]
+    needs: [revisions, configure, pull, stage-opendaq, stage-opcua-modules, stage-mqtt-module,
+            stage-lt-streaming-modules, stage-asam-cmp-modules]
     if: >-
       always() && needs.configure.result == 'success'
       && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     uses: openDAQ/openDAQ-CI/.github/workflows/reusable.yml@v4
     with:
+      repository: ${{ needs.revisions.outputs.repository }}
+      ref: ${{ needs.revisions.outputs.sha }}
       include-jobs: ${{ needs.configure.outputs.jobs }}
       packages: ${{ needs.configure.outputs.packages }}
       cmake-presets: ${{ needs.configure.outputs.cmake-presets }}
