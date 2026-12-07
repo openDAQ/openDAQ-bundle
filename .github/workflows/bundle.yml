@@ -13,7 +13,8 @@ name: Bundle
 # BUNDLE_PREFIX_<STAGING> (configure preset bundle-prefixes), the commits as BUNDLE_REVISION_<LAYER>, the installer
 # packed (package preset installer), into the artifact package-<job>. On schedule every layer is taken at its main,
 # not at bundle.json's. Pushed on schedule and by hand (unless skip-staging-push), in the bundle's own repository;
-# called from another repository (a layer's CI), never.
+# called from another repository (a layer's CI), never. exclude-jobs leaves platforms out: their stagings are neither
+# pulled nor staged, their installers not packed, and such a bundle is never pushed.
 
 on:
   # Mondays, after the stagings of the layers (core 02:00, modules 05:00)
@@ -43,6 +44,12 @@ on:
         default: ""
       exclude-stagings:
         description: "Stagings left out of the bundle, e.g. opcua-modules (;-separated; never opendaq)"
+        type: string
+        default: ""
+      exclude-jobs:
+        description: >-
+          Platforms left out of the bundle, wildcard patterns of their jobs, e.g. '["windows-*", "macos-*", "*-armv8-*"]';
+          a layer staged here does not build them either (empty: every platform; never pushed when set)
         type: string
         default: ""
       skip-staging-push:
@@ -76,6 +83,12 @@ on:
         description: "Stagings left out of the bundle, e.g. opcua-modules (;-separated; never opendaq)"
         type: string
         default: ""
+      exclude-jobs:
+        description: >-
+          Platforms left out of the bundle, wildcard patterns of their jobs, e.g. '["windows-*", "macos-*", "*-armv8-*"]';
+          a layer staged here does not build them either (empty: every platform; never pushed when set)
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -89,6 +102,7 @@ jobs:
       revisions: ${{ steps.revisions.outputs.revisions }}
       platforms: ${{ steps.revisions.outputs.platforms }}
       exclude-jobs: ${{ steps.revisions.outputs.exclude-jobs }}
+      narrowed: ${{ steps.revisions.outputs.narrowed }}
       staging-artifacts: ${{ steps.find.outputs.staging-artifacts }}
       missing: ${{ steps.find.outputs.missing }}
     steps:
@@ -106,7 +120,7 @@ jobs:
           # the bundle's own schedule, not a caller's: a scheduled workflow calling this one has that event too
           SCHEDULED: ${{ github.event_name == 'schedule' && github.repository == 'openDAQ/openDAQ-bundle' }}
         run: |
-          import json, os, re, subprocess, sys
+          import fnmatch, json, os, re, subprocess, sys
 
           # one entry per platform the bundle is assembled for:
           #   key        the reusable.yml job that packs it (its name picks the runner, the compiler, the generator)
@@ -159,9 +173,21 @@ jobs:
               given = (inputs.get(staging) or "").strip()
               revision[staging] = commit(staging, given or ("main" if scheduled else ref))
 
+          # the platforms left out: none of their stagings wanted, no installer; the layers staged here skip them too
+          try:
+              patterns = json.loads((inputs.get("exclude-jobs") or "").strip() or "[]")
+          except ValueError:
+              patterns = None
+          if not isinstance(patterns, list) or not all(isinstance(p, str) for p in patterns):
+              sys.exit(f"::error::exclude-jobs {inputs.get('exclude-jobs')!r} is not a JSON array of patterns")
+          kept = {job: entry for job, entry in JOBS.items() if not any(fnmatch.fnmatchcase(job, p) for p in patterns)}
+          if not kept:
+              sys.exit(f"::error::exclude-jobs {patterns} leaves out every platform: {list(JOBS)}")
+
           platforms = [{"job": job, "triplet": triplet, "generator": generator}
-                       for job, (triplet, generator) in JOBS.items()]
-          outputs = {"revisions": revision, "platforms": platforms, "exclude-jobs": EXCLUDE_JOBS,
+                       for job, (triplet, generator) in kept.items()]
+          outputs = {"revisions": revision, "platforms": platforms, "exclude-jobs": EXCLUDE_JOBS + patterns,
+                     "narrowed": bool(patterns),
                      "repositories": {staging: REPOSITORIES[staging] for staging in revision}}
           print(json.dumps(outputs, indent=2))
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
@@ -401,11 +427,12 @@ jobs:
       cpack-presets: ${{ needs.configure.outputs.cpack-presets }}
 
   # always(): a stage job skipped, its staging pulled, would skip this one too
+  # never a bundle of some platforms (exclude-jobs): its index would carry the identity of the whole one
   push:
     name: Push
-    needs: [configure, build]
+    needs: [revisions, configure, build]
     if: >-
-      always() && needs.build.result == 'success'
+      always() && needs.build.result == 'success' && needs.revisions.outputs.narrowed != 'true'
       && github.repository == 'openDAQ/openDAQ-bundle' && !inputs.skip-staging-push
     permissions:
       contents: read
